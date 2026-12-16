@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -51,6 +52,48 @@ func (r *runner) openDB(dbName string) (*sql.DB, error) {
 		return nil, fmt.Errorf("sql connector: %w", err)
 	}
 	return sql.OpenDB(conn), nil
+}
+
+// logLoginHint explains how to fix a refused Microsoft Entra sign-in: the
+// identity usually has no login on the test instance yet. The statement uses
+// the identity's object ID, read from its token, so it works for a user, a
+// service principal or a managed identity alike.
+func (r *runner) logLoginHint(ctx context.Context, err error) {
+	var sqlErr mssql.Error
+	if r.cfg.SQLUser != "" || !errors.As(err, &sqlErr) || sqlErr.Number != 18456 { // 18456: login failed
+		return
+	}
+	tk, terr := r.cred.GetToken(ctx, policy.TokenRequestOptions{Scopes: []string{sqlScope}})
+	if terr != nil {
+		return
+	}
+	objectID := tokenObjectID(tk.Token)
+	if objectID == "" {
+		return
+	}
+	log.Printf("[preflight] the test instance refused this identity (object ID %s). If it has no login yet, "+
+		"run this in master as the instance's Microsoft Entra admin:\n"+
+		"    CREATE LOGIN [db-backup-verifier] FROM EXTERNAL PROVIDER WITH OBJECT_ID = '%s';\n"+
+		"    ALTER SERVER ROLE sysadmin ADD MEMBER [db-backup-verifier];",
+		objectID, objectID)
+}
+
+// tokenObjectID reads the oid claim from a Microsoft Entra access token. The
+// token is not verified: this is only used to print a hint.
+func tokenObjectID(token string) string {
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		return ""
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return ""
+	}
+	var claims struct {
+		OID string `json:"oid"`
+	}
+	_ = json.Unmarshal(payload, &claims)
+	return claims.OID
 }
 
 var checkdbLogRe = regexp.MustCompile(`found (\d+) errors`)

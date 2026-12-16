@@ -2,6 +2,8 @@
 
 The identity running the tool (your `az login`, or a managed identity) needs three things. None of them give access to production data.
 
+The Container Apps deployment ([scheduling.md](scheduling.md)) sets up 1 and 2 for you, and prints the statement for 3. When a sign-in is refused, `preflight` also prints the statement for whichever identity it runs as.
+
 ## 1. Source (production) instance: read backups
 
 Built-in option: **SQL Managed Instance Contributor** on the source instance. That is broader than needed (it can change the instance), so a custom role is better:

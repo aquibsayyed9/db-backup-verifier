@@ -38,3 +38,14 @@ func TestIsLeftover(t *testing.T) {
 		}
 	}
 }
+
+func TestTokenObjectID(t *testing.T) {
+	// header.payload.signature, payload {"oid":"11111111-2222-3333-4444-555555555555"}
+	token := "eyJhbGciOiJub25lIn0.eyJvaWQiOiIxMTExMTExMS0yMjIyLTMzMzMtNDQ0NC01NTU1NTU1NTU1NTUifQ.sig"
+	if got := tokenObjectID(token); got != "11111111-2222-3333-4444-555555555555" {
+		t.Fatalf("tokenObjectID = %q", got)
+	}
+	if got := tokenObjectID("not-a-token"); got != "" {
+		t.Fatalf("tokenObjectID(garbage) = %q", got)
+	}
+}

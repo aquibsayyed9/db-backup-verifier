@@ -10,9 +10,23 @@ Typical schedule: **point-in-time weekly**, **long-term retention monthly**.
 
 Serverless: a container starts on schedule inside your VNet, runs the test and exits. There is no VM to patch, and nobody can log in and borrow the identity. Cost is per second of run time, usually within the monthly free grant.
 
-Prerequisites: a Container Apps environment in a subnet that can reach the test instance, and a user-assigned managed identity with the permissions in [permissions.md](permissions.md).
+[`deploy/azure/main.bicep`](../deploy/azure/main.bicep) sets up everything in one deployment: a managed identity, its Azure permissions on both instances, a Container Apps environment in your subnet, and two scheduled jobs (weekly PITR, monthly LTR) from the public image `ghcr.io/aquibsayyed9/db-backup-verifier`.
 
-See [`deploy/container-apps/create-jobs.sh`](../deploy/container-apps/create-jobs.sh). It creates two scheduled jobs from the public image `ghcr.io/aquibsayyed9/db-backup-verifier`.
+You need a subnet that can reach the test instance on port 1433: `/27` or larger, delegated to `Microsoft.App/environments`. The person deploying needs Owner or User Access Administrator on the source and target, because the deployment assigns roles there.
+
+```bash
+az deployment group create -g my-jobs-rg -f deploy/azure/main.bicep -p \
+  subnetId=/subscriptions/<sub>/resourceGroups/<rg>/providers/Microsoft.Network/virtualNetworks/<vnet>/subnets/<subnet> \
+  srcResourceGroup=my-prod-rg srcInstance=my-prod-mi srcDatabase=MyDatabase \
+  dstResourceGroup=my-test-rg dstInstance=my-test-mi
+```
+
+Then:
+
+1. Run the `sqlLoginStatement` output in `master` on the test instance, as its Microsoft Entra admin. This is the one step Azure deployments cannot do.
+2. Start a first run instead of waiting for the schedule: the `firstRunCommand` output, `az containerapp job start -g my-jobs-rg -n backup-verify-pitr`.
+
+Optional parameters: `srcSubscriptionId`/`dstSubscriptionId` (default: the current subscription), `enableLtr=false` to test point-in-time only (this also narrows the source permission to the source instance), `pitrSchedule`/`ltrSchedule`, `slackWebhookUrl`, and `settings` for any other setting, for example `settings='{"CHECK_NONEMPTY_TABLES":"dbo.Customers"}'`.
 
 Logs go to the environment's Log Analytics workspace. For alerts on crashes (the tool alerts on test failures itself), add an Azure Monitor alert on failed job executions.
 

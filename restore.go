@@ -138,6 +138,7 @@ func (r *runner) preflight(ctx context.Context) error {
 	pctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	if err := db.PingContext(pctx); err != nil {
+		r.logLoginHint(ctx, err)
 		return fmt.Errorf("connect to %s: %w", r.cfg.DstFQDN, err)
 	}
 	log.Print("[preflight] connected")

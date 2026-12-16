@@ -31,7 +31,8 @@ You need:
 - the Azure CLI, signed in with `az login`.
 
 ```bash
-# 1. Download a release binary (or: go install github.com/aquibsayyed9/db-backup-verifier@latest)
+# 1. Download a binary from https://github.com/aquibsayyed9/db-backup-verifier/releases
+#    (or: go install github.com/aquibsayyed9/db-backup-verifier@latest)
 
 # 2. Create a settings file and fill in the six required values
 db-backup-verifier init > restore.env
@@ -60,7 +61,7 @@ A run ends with:
 [checkdb] clean: 0 allocation and 0 consistency errors, took 16m2s
 [checks] all passed, took 28s
 [cleanup] deleted RestoreTest_pitr_20261208_1050_manual in 18s
-=== Result: PASSED (restore 561s, checkdb 962s, total 27m40s) ===
+=== Result: PASSED; backup point 2026-12-08T08:50:00Z; restore 9m21s, checkdb 16m2s, total 27m40s ===
 ```
 
 The exit code is `0` when the test passed, `1` when it failed, and `2` for bad usage or settings, so any scheduler can act on it.
@@ -133,7 +134,7 @@ Required permissions are listed in [docs/permissions.md](docs/permissions.md). I
 
 Any scheduler that can run a binary and look at its exit code works. See [docs/scheduling.md](docs/scheduling.md) for ready-made setups:
 
-- **Azure Container Apps Job** (recommended): serverless, runs inside your VNet, no VM to maintain.
+- **Azure Container Apps Job** (recommended): serverless, runs inside your VNet, no VM to maintain. One `az deployment` command sets up the jobs, identity and permissions.
 - **Linux VM:** systemd timer.
 - **Windows VM:** Task Scheduler.
 - **GitHub Actions:** self-hosted runner inside the VNet.
