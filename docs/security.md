@@ -5,7 +5,7 @@ A restore test necessarily creates a full copy of production data on the test in
 **What the tool does**
 
 - Production is accessed only through Azure's management API, with a role that can read backups and nothing else. The tool never opens a SQL connection to production.
-- The copy is deleted at the end of every run, pass or fail (unless you set `KEEP_ON_FAILURE`). Copies left by interrupted runs are removed at the next run.
+- The copy is deleted at the end of every run, pass or fail (unless you set `KEEP_ON_FAILURE`, which tags the copy `restore-test-keep` and leaves it for you to delete). Copies left by interrupted runs are removed by a later run once they are older than the longest a run can take.
 - Reports, logs, Slack messages and the results table contain counts, timestamps and durations only, never row data.
 - With managed or workload identity there are no stored passwords.
 

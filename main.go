@@ -43,7 +43,7 @@ Exit codes: 0 passed, 1 failed, 2 bad usage or settings.
 `
 
 func main() {
-	log.SetFlags(log.Ltime | log.LUTC)
+	log.SetFlags(log.Ldate | log.Ltime | log.LUTC)
 
 	args := os.Args[1:]
 	cmd := "run"
@@ -118,7 +118,10 @@ func execute(cfg config.Config, preflightOnly bool) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	testDB := fmt.Sprintf("%s%s_%s_%s", config.TestDBPrefix, cfg.Mode, time.Now().UTC().Format("20060102_1504"), cfg.RunID)
+	testDB := testDBName(cfg.Mode, cfg.RunID, started)
+	if !preflightOnly {
+		log.Printf("restoring into test database %s", testDB)
+	}
 	rep := &report.Report{
 		Mode:      cfg.Mode,
 		CrossSub:  cfg.CrossSubscription(),
@@ -152,7 +155,7 @@ func execute(cfg config.Config, preflightOnly bool) int {
 	}
 	if r.restoreStarted {
 		if runErr != nil && cfg.KeepOnFailure {
-			log.Printf("[cleanup] KEEP_ON_FAILURE=true, leaving %s on %s for investigation", testDB, cfg.DstMI)
+			r.keepDB(cctx, testDB)
 		} else {
 			r.dropDB(cctx, testDB)
 		}
@@ -187,8 +190,14 @@ func execute(cfg config.Config, preflightOnly bool) int {
 		}
 	}
 
-	log.Printf("=== Result: %s (restore %ds, checkdb %ds, total %s) ===",
-		rep.Status, rep.RestoreSeconds, rep.CheckDBSeconds, time.Since(started).Round(time.Second))
+	result := rep.Status
+	if runErr != nil {
+		result += " in stage " + r.stage
+	}
+	log.Printf("=== Result: %s; backup point %s; restore %s, checkdb %s, total %s ===",
+		result, orNone(rep.RestorePoint),
+		time.Duration(rep.RestoreSeconds)*time.Second, time.Duration(rep.CheckDBSeconds)*time.Second,
+		time.Since(started).Round(time.Second))
 
 	// Upload last, so run.log is complete up to this line.
 	if cfg.EvidenceAccount != "" {
@@ -199,4 +208,11 @@ func execute(cfg config.Config, preflightOnly bool) int {
 		return 1
 	}
 	return 0
+}
+
+func orNone(s string) string {
+	if s == "" {
+		return "none"
+	}
+	return s
 }

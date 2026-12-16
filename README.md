@@ -89,7 +89,7 @@ Settings are environment variables. `-config FILE` loads `KEY=VALUE` lines first
 | `RESTORE_OFFSET_MINUTES` | `120` | PITR restore point: this many minutes before now |
 | `RESTORE_TIMEOUT_MINUTES` | `360` | Give up on the restore after this long |
 | `CHECKDB_TIMEOUT_MINUTES` | `180` | Give up on `DBCC CHECKDB` after this long |
-| `KEEP_ON_FAILURE` | `false` | Keep the restored copy when a check fails, for investigation |
+| `KEEP_ON_FAILURE` | `false` | Keep the restored copy when a check fails, for investigation. It is tagged `restore-test-keep` and later runs leave it alone: delete it by hand |
 | `REPORT_DIR` | `restore-report` | Where `report.json` and `run.log` are written |
 | `SQL_USER`, `SQL_PASSWORD` | unset | SQL authentication instead of Microsoft Entra. Meant for manual runs |
 | `SLACK_WEBHOOK_URL` | unset | Slack incoming webhook for PASSED/FAILED messages |
@@ -153,7 +153,7 @@ The common practice is a point-in-time test weekly and a long-term retention tes
 - The tool only deletes databases whose names start with `RestoreTest_`, and only on the test instance.
 - It refuses to run when the target is the source instance.
 - It never opens a SQL connection to production.
-- Leftover test databases from interrupted runs are removed at the start of the next run.
+- Leftover test databases from interrupted runs are removed at the start of the next run, once they are older than the longest a run can take (`RESTORE_TIMEOUT_MINUTES` + `CHECKDB_TIMEOUT_MINUTES` + 1 hour). Younger ones may belong to a run still in progress and are left alone.
 
 ## Building from source
 

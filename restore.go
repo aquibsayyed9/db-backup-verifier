@@ -19,7 +19,32 @@ import (
 	"github.com/aquibsayyed9/db-backup-verifier/internal/report"
 )
 
-const pollEvery = 30 * time.Second
+const (
+	pollEvery = 30 * time.Second
+	logEvery  = 5 * time.Minute
+
+	// testDBTimeLayout is the start time inside a test database name:
+	// RestoreTest_<mode>_<yyyymmdd_hhmm>_<run id>
+	testDBTimeLayout = "20060102_1504"
+
+	// keepTag marks a copy kept by KEEP_ON_FAILURE; the leftover sweep skips it.
+	keepTag = "restore-test-keep"
+)
+
+// testDBName names the database a run restores into.
+func testDBName(mode, runID string, started time.Time) string {
+	return fmt.Sprintf("%s%s_%s_%s", config.TestDBPrefix, mode, started.UTC().Format(testDBTimeLayout), runID)
+}
+
+// testDBStarted reads the start time back from a test database name.
+func testDBStarted(name string) (time.Time, bool) {
+	parts := strings.SplitN(strings.TrimPrefix(name, config.TestDBPrefix), "_", 4)
+	if len(parts) < 3 {
+		return time.Time{}, false
+	}
+	t, err := time.Parse(testDBTimeLayout, parts[1]+"_"+parts[2])
+	return t, err == nil
+}
 
 type runner struct {
 	cfg            config.Config
@@ -125,9 +150,9 @@ func (r *runner) run(ctx context.Context) error {
 	}
 	cfg := r.cfg
 
-	log.Print("[preflight] checking the target for leftover test databases")
+	log.Print("[sweep] checking the target for test databases left by earlier runs")
 	if err := r.sweepLeftovers(ctx); err != nil {
-		log.Printf("[preflight] WARNING: leftover sweep: %v", err)
+		log.Printf("[sweep] WARNING: could not list databases on the target: %v", err)
 	}
 
 	// ---- restore ----------------------------------------------------------------
@@ -169,7 +194,8 @@ func (r *runner) run(ctx context.Context) error {
 		return fmt.Errorf("start restore: %w", err)
 	}
 	r.restoreStarted = true
-	log.Print("[restore] accepted by Azure, waiting for it to finish")
+	log.Printf("[restore] accepted by Azure, waiting up to %s (progress every %s)", cfg.RestoreTimeout, logEvery)
+	lastLog := time.Now()
 	for !poller.Done() {
 		select {
 		case <-rctx.Done():
@@ -183,7 +209,10 @@ func (r *runner) run(ctx context.Context) error {
 			log.Printf("[restore] WARNING: status check failed, retrying: %v", err)
 			continue
 		}
-		log.Printf("[restore] in progress, %s elapsed", time.Since(t0).Round(time.Second))
+		if time.Since(lastLog) >= logEvery {
+			log.Printf("[restore] still restoring, %s elapsed", time.Since(t0).Round(time.Minute))
+			lastLog = time.Now()
+		}
 	}
 	if _, err := poller.Result(rctx); err != nil {
 		return fmt.Errorf("restore: %w", err)
@@ -267,6 +296,9 @@ func (r *runner) pickLTRBackup(ctx context.Context) (string, time.Time, error) {
 // sweepLeftovers deletes test databases left by runs that died before cleanup.
 // Only names with the test prefix, only on the target instance.
 func (r *runner) sweepLeftovers(ctx context.Context) error {
+	// No run lasts longer than its two timeouts plus an hour for data checks
+	// and cleanup, so anything younger may belong to a run still in progress.
+	maxAge := r.cfg.RestoreTimeout + r.cfg.CheckDBTimeout + time.Hour
 	pager := r.dstDBs.NewListByInstancePager(r.cfg.DstRG, r.cfg.DstMI, nil)
 	for pager.More() {
 		page, err := pager.NextPage(ctx)
@@ -274,13 +306,50 @@ func (r *runner) sweepLeftovers(ctx context.Context) error {
 			return err
 		}
 		for _, d := range page.Value {
-			if d != nil && d.Name != nil && strings.HasPrefix(*d.Name, config.TestDBPrefix) {
-				log.Printf("[preflight] removing leftover %s", *d.Name)
-				r.dropDB(ctx, *d.Name)
+			if d == nil || d.Name == nil || !strings.HasPrefix(*d.Name, config.TestDBPrefix) {
+				continue
 			}
+			remove, why := isLeftover(*d.Name, d.Tags, time.Now(), maxAge)
+			if !remove {
+				log.Printf("[sweep] leaving %s: %s", *d.Name, why)
+				continue
+			}
+			log.Printf("[sweep] removing %s: %s", *d.Name, why)
+			r.dropDB(ctx, *d.Name)
 		}
 	}
 	return nil
+}
+
+// isLeftover decides whether the sweep may delete a test database, and says why.
+func isLeftover(name string, tags map[string]*string, now time.Time, maxAge time.Duration) (bool, string) {
+	if _, kept := tags[keepTag]; kept {
+		return false, "kept for investigation (KEEP_ON_FAILURE); delete it by hand when done"
+	}
+	started, ok := testDBStarted(name)
+	if !ok {
+		return false, "start time not readable from the name; delete it by hand if it is not in use"
+	}
+	age := now.Sub(started).Round(time.Minute)
+	if age < maxAge {
+		return false, fmt.Sprintf("started %s ago, may belong to a run still in progress (limit %s)", age, maxAge)
+	}
+	return true, fmt.Sprintf("started %s ago, its run is long over", age)
+}
+
+// keepDB tags a failed run's copy so later sweeps leave it for investigation.
+func (r *runner) keepDB(ctx context.Context, name string) {
+	p, err := r.dstDBs.BeginUpdate(ctx, r.cfg.DstRG, r.cfg.DstMI, name,
+		armsql.ManagedDatabaseUpdate{Tags: map[string]*string{keepTag: to.Ptr("true")}}, nil)
+	if err == nil {
+		_, err = p.PollUntilDone(ctx, &runtime.PollUntilDoneOptions{Frequency: pollEvery})
+	}
+	if err != nil {
+		log.Printf("[cleanup] WARNING: could not tag %s as kept, so a later run will delete it: %v", name, err)
+		return
+	}
+	log.Printf("[cleanup] KEEP_ON_FAILURE: left %s on %s with tag %s; later runs will not touch it, delete it by hand when done",
+		name, r.cfg.DstMI, keepTag)
 }
 
 func (r *runner) dropDB(ctx context.Context, name string) {
