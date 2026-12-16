@@ -1,0 +1,43 @@
+# binaries
+/db-backup-verifier
+/db-backup-verifier.exe
+/dist/
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+
+# test and coverage output
+*.out
+coverage.*
+
+# run output
+restore-report/
+
+# local settings and secrets: never commit these
+.env
+.env.*
+*.env
+!*.env.example
+!.env.example
+*.pem
+*.key
+*.pfx
+
+# backups and editor leftovers
+*.bak
+*.orig
+*_backup
+*.go_backup
+*~
+*.swp
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Windows download markers (NTFS alternate data streams copied from WSL)
+*:Zone.Identifier
+*Zone.Identifier

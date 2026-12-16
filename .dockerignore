@@ -1,0 +1,9 @@
+.git
+.github
+old
+dist
+restore-report
+.env
+.env.*
+*.env
+*:Zone.Identifier

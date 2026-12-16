@@ -1,0 +1,15 @@
+services:
+  mssql:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    container_name: mssql_test_runner
+    restart: always
+    environment:
+      - ACCEPT_EULA=Y
+      - MSSQL_SA_PASSWORD=${MSSQL_PASSWORD:?set MSSQL_PASSWORD in .env}
+      - MSSQL_PID=Developer
+    ports:
+      - "1433:1433"
+
+networks:
+  default:
+    name: local_test_net

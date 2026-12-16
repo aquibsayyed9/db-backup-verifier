@@ -1,0 +1,12 @@
+# Long-term retention restore test on the 2nd of every month. Times are UTC.
+[Unit]
+Description=Monthly long-term retention backup restore test
+
+[Timer]
+OnCalendar=*-*-02 01:47:00 UTC
+Persistent=true
+RandomizedDelaySec=10m
+Unit=db-backup-verifier@ltr.service
+
+[Install]
+WantedBy=timers.target

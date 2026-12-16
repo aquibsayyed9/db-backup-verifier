@@ -1,0 +1,12 @@
+{
+  "Name": "MI Backup Verifier - Source Reader",
+  "Description": "Read SQL Managed Instance backups for restore testing. No data or configuration access.",
+  "Actions": [
+    "Microsoft.Sql/managedInstances/read",
+    "Microsoft.Sql/managedInstances/databases/read",
+    "Microsoft.Sql/managedInstances/databases/readBackups/action",
+    "Microsoft.Sql/locations/longTermRetentionManagedInstances/longTermRetentionDatabases/longTermRetentionManagedInstanceBackups/read"
+  ],
+  "NotActions": [],
+  "AssignableScopes": ["/subscriptions/<source-subscription-id>"]
+}

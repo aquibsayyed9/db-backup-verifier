@@ -1,0 +1,12 @@
+# Point-in-time restore test every Saturday. Times are UTC; change to suit.
+[Unit]
+Description=Weekly point-in-time backup restore test
+
+[Timer]
+OnCalendar=Sat *-*-* 01:23:00 UTC
+Persistent=true
+RandomizedDelaySec=10m
+Unit=db-backup-verifier@pitr.service
+
+[Install]
+WantedBy=timers.target

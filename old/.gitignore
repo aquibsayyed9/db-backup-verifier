@@ -1,0 +1,10 @@
+.env
+*.exe
+*.bak
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+db-backup-verifier

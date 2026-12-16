@@ -1,0 +1,312 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"math/rand/v2"
+	"strings"
+	"time"
+
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/runtime"
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
+	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
+	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/sql/armsql/v2"
+
+	"github.com/aquibsayyed9/db-backup-verifier/internal/config"
+	"github.com/aquibsayyed9/db-backup-verifier/internal/report"
+)
+
+const pollEvery = 30 * time.Second
+
+type runner struct {
+	cfg            config.Config
+	rep            *report.Report
+	testDB         string
+	stage          string
+	restoreStarted bool
+
+	cred      azcore.TokenCredential
+	dstDBs    *armsql.ManagedDatabasesClient
+	ltrClient *armsql.LongTermRetentionManagedInstanceBackupsClient
+	srcMI     *armsql.ManagedInstance
+	dstMI     *armsql.ManagedInstance
+}
+
+// preflight signs in, reads both instances and checks they can be used.
+// It changes nothing.
+func (r *runner) preflight(ctx context.Context) error {
+	cfg := r.cfg
+	r.stage = "preflight"
+
+	// DefaultAzureCredential: az login locally, managed identity in Azure
+	// (AZURE_CLIENT_ID selects a user-assigned one), workload identity on AKS.
+	log.Print("[preflight] signing in to Azure")
+	var err error
+	if r.cred, err = azidentity.NewDefaultAzureCredential(nil); err != nil {
+		return fmt.Errorf("azure credential: %w", err)
+	}
+	if r.dstDBs, err = armsql.NewManagedDatabasesClient(cfg.DstSub, r.cred, nil); err != nil {
+		return err
+	}
+	dstMIs, err := armsql.NewManagedInstancesClient(cfg.DstSub, r.cred, nil)
+	if err != nil {
+		return err
+	}
+	srcMIs, err := armsql.NewManagedInstancesClient(cfg.SrcSub, r.cred, nil)
+	if err != nil {
+		return err
+	}
+	if r.ltrClient, err = armsql.NewLongTermRetentionManagedInstanceBackupsClient(cfg.SrcSub, r.cred, nil); err != nil {
+		return err
+	}
+
+	log.Printf("[preflight] reading target instance %s/%s", cfg.DstRG, cfg.DstMI)
+	dst, err := dstMIs.Get(ctx, cfg.DstRG, cfg.DstMI, nil)
+	if err != nil {
+		return fmt.Errorf("read target instance: %w", err)
+	}
+	r.dstMI = &dst.ManagedInstance
+	log.Printf("[preflight] reading source instance %s/%s", cfg.SrcRG, cfg.SrcMI)
+	src, err := srcMIs.Get(ctx, cfg.SrcRG, cfg.SrcMI, nil)
+	if err != nil {
+		return fmt.Errorf("read source instance: %w", err)
+	}
+	r.srcMI = &src.ManagedInstance
+
+	if strings.EqualFold(deref(r.srcMI.ID), deref(r.dstMI.ID)) {
+		return errors.New("source and target are the same instance")
+	}
+	if !strings.EqualFold(deref(r.srcMI.Location), deref(r.dstMI.Location)) {
+		return fmt.Errorf("source is in %s and target in %s: restores to another instance need the same region",
+			deref(r.srcMI.Location), deref(r.dstMI.Location))
+	}
+	log.Printf("[preflight] both instances found in %s", deref(r.dstMI.Location))
+
+	if r.cfg.DstFQDN == "" {
+		if r.dstMI.Properties == nil || deref(r.dstMI.Properties.FullyQualifiedDomainName) == "" {
+			return errors.New("could not read the target host name from Azure: set DST_FQDN")
+		}
+		r.cfg.DstFQDN = deref(r.dstMI.Properties.FullyQualifiedDomainName)
+	}
+	log.Printf("[preflight] target host %s", r.cfg.DstFQDN)
+
+	if r.cfg.Mode == "ltr" {
+		n, err := r.countLTRBackups(ctx)
+		if err != nil {
+			return err
+		}
+		log.Printf("[preflight] %d long-term retention backups available", n)
+		if n == 0 {
+			return errors.New("no long-term retention backups found for the source database")
+		}
+	}
+
+	log.Print("[preflight] connecting to the target instance")
+	db, err := r.openDB("master")
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	pctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	if err := db.PingContext(pctx); err != nil {
+		return fmt.Errorf("connect to %s: %w", r.cfg.DstFQDN, err)
+	}
+	log.Print("[preflight] connected")
+	return nil
+}
+
+func (r *runner) run(ctx context.Context) error {
+	if err := r.preflight(ctx); err != nil {
+		return err
+	}
+	cfg := r.cfg
+
+	log.Print("[preflight] checking the target for leftover test databases")
+	if err := r.sweepLeftovers(ctx); err != nil {
+		log.Printf("[preflight] WARNING: leftover sweep: %v", err)
+	}
+
+	// ---- restore ----------------------------------------------------------------
+	r.stage = "restore"
+	props := &armsql.ManagedDatabaseProperties{}
+	switch cfg.Mode {
+	case "pitr":
+		rp := time.Now().UTC().Add(-cfg.RestoreOffset).Truncate(time.Second)
+		r.rep.RestorePoint = rp.Format(time.RFC3339)
+		props.CreateMode = to.Ptr(armsql.ManagedDatabaseCreateModePointInTimeRestore)
+		props.RestorePointInTime = to.Ptr(rp)
+		srcDBID := fmt.Sprintf("%s/databases/%s", deref(r.srcMI.ID), cfg.SrcDB)
+		if cfg.CrossSubscription() {
+			props.CrossSubscriptionSourceDatabaseID = to.Ptr(srcDBID)
+			props.CrossSubscriptionTargetManagedInstanceID = r.dstMI.ID
+		} else {
+			props.SourceDatabaseID = to.Ptr(srcDBID)
+		}
+		log.Printf("[restore] point-in-time restore of %s/%s as of %s into %s/%s",
+			cfg.SrcMI, cfg.SrcDB, r.rep.RestorePoint, cfg.DstMI, r.testDB)
+	case "ltr":
+		id, taken, err := r.pickLTRBackup(ctx)
+		if err != nil {
+			return err
+		}
+		r.rep.LTRBackupID = id
+		r.rep.RestorePoint = taken.UTC().Format(time.RFC3339)
+		props.CreateMode = to.Ptr(armsql.ManagedDatabaseCreateModeRestoreLongTermRetentionBackup)
+		props.LongTermRetentionBackupResourceID = to.Ptr(id)
+		log.Printf("[restore] long-term retention backup taken %s into %s/%s", r.rep.RestorePoint, cfg.DstMI, r.testDB)
+	}
+
+	t0 := time.Now()
+	rctx, rcancel := context.WithTimeout(ctx, cfg.RestoreTimeout)
+	defer rcancel()
+	poller, err := r.dstDBs.BeginCreateOrUpdate(rctx, cfg.DstRG, cfg.DstMI, r.testDB,
+		armsql.ManagedDatabase{Location: r.dstMI.Location, Properties: props}, nil)
+	if err != nil {
+		return fmt.Errorf("start restore: %w", err)
+	}
+	r.restoreStarted = true
+	log.Print("[restore] accepted by Azure, waiting for it to finish")
+	for !poller.Done() {
+		select {
+		case <-rctx.Done():
+			return fmt.Errorf("restore: %w", rctx.Err())
+		case <-time.After(pollEvery):
+		}
+		if _, err := poller.Poll(rctx); err != nil {
+			if poller.Done() {
+				break // terminal failure; Result returns it
+			}
+			log.Printf("[restore] WARNING: status check failed, retrying: %v", err)
+			continue
+		}
+		log.Printf("[restore] in progress, %s elapsed", time.Since(t0).Round(time.Second))
+	}
+	if _, err := poller.Result(rctx); err != nil {
+		return fmt.Errorf("restore: %w", err)
+	}
+	r.rep.RestoreSeconds = int(time.Since(t0).Seconds())
+	log.Printf("[restore] finished in %s", time.Since(t0).Round(time.Second))
+
+	// ---- checks -----------------------------------------------------------------
+	r.stage = "sql_connect"
+	log.Printf("[sql] connecting to %s, database %s", cfg.DstFQDN, r.testDB)
+	db, err := r.openDB(r.testDB)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	pctx, pcancel := context.WithTimeout(ctx, 2*time.Minute)
+	err = db.PingContext(pctx)
+	pcancel()
+	if err != nil {
+		return fmt.Errorf("connect to the restored database: %w", err)
+	}
+
+	r.stage = "checkdb"
+	log.Print("[checkdb] running DBCC CHECKDB (progress every minute)")
+	t0 = time.Now()
+	if err := r.runCheckDB(ctx, db); err != nil {
+		return err
+	}
+	r.rep.CheckDBSeconds = int(time.Since(t0).Seconds())
+	log.Printf("[checkdb] clean: 0 allocation and 0 consistency errors, took %s", time.Since(t0).Round(time.Second))
+
+	r.stage = "data_checks"
+	t0 = time.Now()
+	out, err := r.runChecks(ctx, db)
+	r.rep.CheckOutput = out
+	if err != nil {
+		return fmt.Errorf("data checks: %w", err)
+	}
+	log.Printf("[checks] all passed, took %s", time.Since(t0).Round(time.Second))
+
+	r.stage = "done"
+	return nil
+}
+
+func (r *runner) listLTRBackups(ctx context.Context) ([]*armsql.ManagedInstanceLongTermRetentionBackup, error) {
+	var all []*armsql.ManagedInstanceLongTermRetentionBackup
+	pager := r.ltrClient.NewListByDatabasePager(deref(r.srcMI.Location), r.cfg.SrcMI, r.cfg.SrcDB, nil)
+	for pager.More() {
+		page, err := pager.NextPage(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("list long-term retention backups: %w", err)
+		}
+		for _, b := range page.Value {
+			if b != nil && b.ID != nil && b.Properties != nil && b.Properties.BackupTime != nil {
+				all = append(all, b)
+			}
+		}
+	}
+	return all, nil
+}
+
+func (r *runner) countLTRBackups(ctx context.Context) (int, error) {
+	all, err := r.listLTRBackups(ctx)
+	return len(all), err
+}
+
+// pickLTRBackup picks one at random, so over many runs weekly, monthly and
+// yearly backups all get tested.
+func (r *runner) pickLTRBackup(ctx context.Context) (string, time.Time, error) {
+	all, err := r.listLTRBackups(ctx)
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	if len(all) == 0 {
+		return "", time.Time{}, errors.New("no long-term retention backups found")
+	}
+	b := all[rand.IntN(len(all))]
+	return *b.ID, *b.Properties.BackupTime, nil
+}
+
+// sweepLeftovers deletes test databases left by runs that died before cleanup.
+// Only names with the test prefix, only on the target instance.
+func (r *runner) sweepLeftovers(ctx context.Context) error {
+	pager := r.dstDBs.NewListByInstancePager(r.cfg.DstRG, r.cfg.DstMI, nil)
+	for pager.More() {
+		page, err := pager.NextPage(ctx)
+		if err != nil {
+			return err
+		}
+		for _, d := range page.Value {
+			if d != nil && d.Name != nil && strings.HasPrefix(*d.Name, config.TestDBPrefix) {
+				log.Printf("[preflight] removing leftover %s", *d.Name)
+				r.dropDB(ctx, *d.Name)
+			}
+		}
+	}
+	return nil
+}
+
+func (r *runner) dropDB(ctx context.Context, name string) {
+	if !strings.HasPrefix(name, config.TestDBPrefix) {
+		log.Printf("[cleanup] refusing to delete %s: not a test database", name)
+		return
+	}
+	if r.dstDBs == nil {
+		return
+	}
+	log.Printf("[cleanup] deleting %s on %s", name, r.cfg.DstMI)
+	t0 := time.Now()
+	p, err := r.dstDBs.BeginDelete(ctx, r.cfg.DstRG, r.cfg.DstMI, name, nil)
+	if err == nil {
+		_, err = p.PollUntilDone(ctx, &runtime.PollUntilDoneOptions{Frequency: pollEvery})
+	}
+	if err != nil {
+		log.Printf("[cleanup] WARNING: could not delete %s; delete it by hand or let the next run remove it: %v", name, err)
+		return
+	}
+	log.Printf("[cleanup] deleted %s in %s", name, time.Since(t0).Round(time.Second))
+}
+
+func deref(s *string) string {
+	if s == nil {
+		return ""
+	}
+	return *s
+}

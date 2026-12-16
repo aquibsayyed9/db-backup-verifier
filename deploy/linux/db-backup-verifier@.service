@@ -1,0 +1,19 @@
+# Runs one restore test. The instance name is the mode: db-backup-verifier@pitr, db-backup-verifier@ltr
+[Unit]
+Description=Azure SQL Managed Instance backup restore test (%i)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/db-backup-verifier run -config /etc/db-backup-verifier/restore.env -mode %i
+Environment=REPORT_DIR=/var/lib/db-backup-verifier/%i
+WorkingDirectory=/var/lib/db-backup-verifier
+TimeoutStartSec=8h
+
+# Hardening
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/db-backup-verifier

@@ -1,0 +1,44 @@
+# Example workflow for a repository of your own. Needs a self-hosted runner
+# inside the VNet (GitHub-hosted runners cannot reach a private instance),
+# labelled "backup-verifier", with a managed identity or `az login`.
+name: backup restore test
+
+on:
+  schedule:
+    - cron: "23 1 * * 6" # PITR, Saturdays 01:23 UTC
+    - cron: "47 1 2 * *" # LTR, 2nd of the month 01:47 UTC
+  workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        options: [pitr, ltr]
+        default: pitr
+
+jobs:
+  test:
+    runs-on: [self-hosted, backup-verifier]
+    timeout-minutes: 480
+    env:
+      MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.mode || (github.event.schedule == '47 1 2 * *' && 'ltr' || 'pitr') }}
+      AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      SRC_SUBSCRIPTION_ID: ${{ vars.SRC_SUBSCRIPTION_ID }}
+      SRC_RG: ${{ vars.SRC_RG }}
+      SRC_MI: ${{ vars.SRC_MI }}
+      SRC_DB: ${{ vars.SRC_DB }}
+      DST_SUBSCRIPTION_ID: ${{ vars.DST_SUBSCRIPTION_ID }}
+      DST_RG: ${{ vars.DST_RG }}
+      DST_MI: ${{ vars.DST_MI }}
+      SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+    steps:
+      - name: Download db-backup-verifier
+        shell: bash
+        run: |
+          curl -fsSL -o dbv https://github.com/aquibsayyed9/db-backup-verifier/releases/latest/download/db-backup-verifier-linux-amd64
+          chmod +x dbv
+      - name: Restore test
+        run: ./dbv run
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: restore-report-${{ env.MODE }}-${{ github.run_id }}
+          path: restore-report/
